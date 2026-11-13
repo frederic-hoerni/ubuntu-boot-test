@@ -6,7 +6,7 @@ setup(
     install_requires=[
         "pyOpenSSL",
         "pexpect",
-        "pyuefivars",
+        "uefivars",
         "requests",
     ],
     include_package_data=True,

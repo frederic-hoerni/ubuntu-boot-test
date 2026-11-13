@@ -107,6 +107,7 @@ class VirtualMachine:
 
     self._disk_image_path = os.path.join(self._vmdir, "disk.img")
     if image_url is not None:
+      print(f"Downloading cloud image: {image_url}")
       download_file(image_url, self._disk_image_path)
 
     self._cloud_init_seed_path = os.path.join(self._vmdir, "cloud-init.seed")

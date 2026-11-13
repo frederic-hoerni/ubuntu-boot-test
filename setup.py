@@ -8,6 +8,7 @@ setup(
         "pexpect",
         "uefivars",
         "requests",
+        "distro-info",
     ],
     include_package_data=True,
     packages=find_packages(include=["ubuntu_boot_test", "ubuntu_boot_test.*"]),

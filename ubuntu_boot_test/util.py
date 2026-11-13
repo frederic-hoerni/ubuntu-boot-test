@@ -19,6 +19,7 @@
 from enum import Enum
 from OpenSSL import crypto
 from ubuntu_boot_test.config import *
+from distro_info import UbuntuDistroInfo
 import atexit
 import binascii
 import gzip
@@ -29,6 +30,7 @@ import signal
 import struct
 import subprocess
 import sys
+import urllib
 
 
 class Arch(Enum):
@@ -75,15 +77,46 @@ def kvm_supported(guest_arch):
     return True
   return False
 
+def url_exists(url):
+    try:
+        request = urllib.request.Request(url, method="HEAD")
+        response =  urllib.request.urlopen(request, timeout=5)
+        print(response)
+        return response.status == 200
+    except Exception:
+        return False
+
+def latest_stable():
+  return UbuntuDistroInfo().stable()
+
 def ubuntu_cloud_url(release, arch):
   arch = { Arch.AMD64: "amd64",
            Arch.ARM64: "arm64",
            Arch.PPC64EL: "ppc64el" }[arch]
 
+  def make_url(rel):
+    return (
+      f"http://cloud-images.ubuntu.com/"
+      f"{rel}/current/{rel}-server-cloudimg-{arch}.img"
+    )
+
   if LOCAL_IMG_SERVER:
     return f"http://localhost/cloudimg/{release}-server-cloudimg-{arch}.img"
-  else:
-    return f"http://cloud-images.ubuntu.com/{release}/current/{release}-server-cloudimg-{arch}.img"
+
+  # try with the current release
+  url = make_url(release)
+  if url_exists(url):
+    return url
+
+  # In the case that devel cloud image is missing, try the last stable
+  prev = latest_stable()
+  print(f"WARN: No cloud image found for {release} at '{url}'. Attempting to fallback to stable release '{prev}'")
+  fallback_url = make_url(prev)
+  if url_exists(fallback_url):
+    print(f"'{prev}' image found.")
+    return fallback_url
+
+  raise FileNotFoundError(f"No cloud image found for {release} or latest stable release {prev} at '{fallback_url}'")
 
 def opensuse_cloud_url(arch):
   # NOTE: openSUSE Tumebleweed seems to not provide ARM64 cloud images,

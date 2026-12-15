@@ -1,6 +1,6 @@
-# ubuntu-boot-test: cmd_nullboot.py: nullboot boot test
+# ubuntu-boot-test: cmd_nullboot.py: test nullboot package
 #
-# Copyright (C) 2023 Canonical, Ltd.
+# Copyright (C) 2026 Canonical, Ltd.
 # Author: Mate Kukri <mate.kukri@canonical.com>
 #
 # This program is free software; you can redistribute it and/or modify
@@ -21,6 +21,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ from dataclasses import dataclass
 from pprint import pformat
 from time import sleep
 
-from ubuntu_boot_test import config, util
+from ubuntu_boot_test import config, nbd, util
 from ubuntu_boot_test.efibootvars import EFIVars
 from ubuntu_boot_test.efibootvars import boot_entry_hex_str, boot_order_hex_str
 from ubuntu_boot_test.tpm import TPM
@@ -45,6 +46,10 @@ PACKAGE_SETS = {
 # test the state of different variables
 NULLBOOT_WAIT_TIME = datetime.timedelta(seconds=15)
 
+# Assume the rootfs partition is the first one, which is the case in Ubuntu cloud images.
+# A more flexible way would be to detect which partition has the Linux filesystem GUID.
+PARTITION_ROOTFS_P1 = "p1"
+
 if config.DEBUG:
     logging.basicConfig(level=logging.DEBUG)
 else:
@@ -52,35 +57,11 @@ else:
 LOGGER = logging.getLogger(__name__)
 
 
-class EncryptCloudImage:
-    """Singleton class to download and execute encrypt-cloud-image."""
+class GenericEncrypter:
+    """Helper class for encrypting and deploying images."""
 
-    # NOTE: Someone can easily `EncryptCloudImage._instance = None` and
-    # this is no longer a "Singleton", but the idea is that there should
-    # not be multiple downloads of encrypt-cloud-image regardless of how
-    # many CVMs are downloaded or encrypted.
-
-    _instance = None
-
-    def __new__(cls, install_dir: str):
-        if cls._instance is None:
-            # Only allow one instance
-            cls._instance = super(EncryptCloudImage, cls).__new__(cls)
-        return cls._instance
-
-    def __init__(self, install_dir: str):
-        """
-        Downloads the encrypt_cloud_image package in order to encrypt the
-        CVM image.
-        """
-        EncryptCloudImage._ensure_nbd_loaded()
-        # Download encrypt-cloud-image and mark it executable
-        eci_path = os.path.join(install_dir, "encrypt-cloud-image")
-        util.github_download_release_asset(
-            "canonical/encrypt-cloud-image", "latest", "encrypt-cloud-image", eci_path
-        )
-        util.runcmd(["chmod", "+x", eci_path])
-        self.executable = eci_path
+    def __init__(self):
+        self.executable = None  # path to the backend program
 
     def encrypt(
         self,
@@ -115,28 +96,72 @@ class EncryptCloudImage:
                 self.executable,
                 "deploy",
                 "--srk-pub",
-                "srk.pub",
+                srk_path,
                 "--uefi-config",
                 uefi_config_path,
                 "--add-efi-boot-manager-profile",
                 "--add-efi-secure-boot-profile",
                 "--add-ubuntu-kernel-profile",
-                "disk.img",
+                encrypted_image_name,
             ],
             cwd=cwd,
         )
 
-    @staticmethod
-    def _ensure_nbd_loaded() -> None:
+
+class NullbootEncrypter(GenericEncrypter):
+    """Helper class for encrypting and deploying images with mechanism 'nullboot'"""
+
+    def extract_nullbootctl(self, workdir: str, image_name: str):
         """
-        Checks that the nbd module is loaded; required for CVM encryption.
+        Extract nullbootctl from the workdir/image_name into install_dir.
         """
-        lsmod_result = subprocess.run(["lsmod"], stdout=subprocess.PIPE)
-        if b"nbd" not in lsmod_result.stdout:
-            if os.getuid() != 0:
-                assert False, "Need root to load nbd"
-            if subprocess.run(["modprobe", "nbd"]).returncode != 0:
-                assert False, "Failed to load nbd"
+        nbd_device = nbd.connect(os.path.join(workdir, image_name), read_only=True)
+
+        try:
+            partition_rootfs = nbd_device + PARTITION_ROOTFS_P1
+
+            # Mount rootfs
+            image_mnt = os.path.join(workdir, "mnt")
+            os.mkdir(image_mnt)
+            util.runcmd(["mount", "-o", "ro", partition_rootfs, image_mnt])
+
+            shutil.copy(os.path.join(image_mnt, "usr", "bin", "nullbootctl"), workdir)
+
+        finally:
+            util.runcmd(["umount", image_mnt], assert_ok=False)
+            nbd.disconnect(nbd_device)
+
+        self.executable = os.path.join(workdir, "nullbootctl")
+
+
+class EncryptCloudImage(GenericEncrypter):
+    """Singleton class to download and execute encrypt-cloud-image."""
+
+    # NOTE: Someone can easily `EncryptCloudImage._instance = None` and
+    # this is no longer a "Singleton", but the idea is that there should
+    # not be multiple downloads of encrypt-cloud-image regardless of how
+    # many CVMs are downloaded or encrypted.
+
+    _instance = None
+
+    def __new__(cls, install_dir: str):
+        if cls._instance is None:
+            # Only allow one instance
+            cls._instance = super(EncryptCloudImage, cls).__new__(cls)
+        return cls._instance
+
+    def __init__(self, install_dir: str):
+        """
+        Downloads the encrypt_cloud_image package in order to encrypt the
+        CVM image.
+        """
+        # Download encrypt-cloud-image and mark it executable
+        eci_path = os.path.join(install_dir, "encrypt-cloud-image")
+        util.github_download_release_asset(
+            "canonical/encrypt-cloud-image", "latest", "encrypt-cloud-image", eci_path
+        )
+        util.runcmd(["chmod", "+x", eci_path])
+        self.executable = eci_path
 
 
 @dataclass
@@ -256,6 +281,49 @@ class ConfidentialVirtualMachine(VirtualMachine):
         )
         return vhd_name
 
+    @staticmethod
+    def install_packages_offline(workdir: str, vhd_image: str, packages: list):
+        """
+        Install packages in an offline vhd image.
+        """
+        assert (
+            len(packages) > 0
+        ), "install_packages_offline cannot run with an empty list of packages"
+
+        nbd_device = nbd.connect(os.path.join(workdir, vhd_image))
+
+        try:
+            partition_rootfs = nbd_device + PARTITION_ROOTFS_P1
+
+            # Mount rootfs
+            newroot = os.path.join(workdir, "newroot")
+            os.mkdir(newroot)
+            util.runcmd(["mount", partition_rootfs, newroot])
+
+            # Copy package files into newroot/tmp/...
+            tmp_pkg_dir = os.path.join(newroot, "tmp", "ubuntu-boot-test")
+            os.mkdir(tmp_pkg_dir)
+            chrooted_pkg_paths = []
+            for pkg_file in packages:
+                shutil.copy2(pkg_file, tmp_pkg_dir)
+                chrooted_pkg_paths.append(
+                    os.path.join("/tmp", "ubuntu-boot-test", os.path.basename(pkg_file))
+                )
+
+            # Perform installation in chroot
+            cmd = [
+                "chroot",
+                newroot,
+                "dpkg",
+                "--no-triggers",
+                "--install",
+            ] + chrooted_pkg_paths
+            util.runcmd(cmd)
+
+        finally:
+            util.runcmd(["umount", newroot], assert_ok=False)
+            nbd.disconnect(nbd_device)
+
 
 def build_signed_bad_uki(efi_signature: EFISignature, version: int, cwd: str) -> str:
     """
@@ -361,6 +429,17 @@ def register(subparsers) -> None:
         "-a", "--arch", required=True, type=util.Arch, help="Guest architecture"
     )
     parser.add_argument(
+        "--deploy-mechanism",
+        choices=["encrypt-cloud-image", "nullboot"],
+        default="encrypt-cloud-image",
+        help="Mechanism used to encrypt and deploy the image",
+    )
+    parser.add_argument(
+        "--preinstall",
+        action="store_true",
+        help="Install the given packages in the cloud image before encryption",
+    )
+    parser.add_argument(
         "packages",
         nargs="*",
         help="List of packages to install (instead of apt-get download)",
@@ -373,21 +452,47 @@ def test_recovery_key(
     """
     This tests creating, listing and deleting recovery keys.
     """
-    LOGGER.info("Test nullbootctl recovery-key starting")
-    recovery_key1 = cvm.run_cmd(["nullbootctl", "recovery-key", "--create", "--name", "recovery-1"])
-    assert re.match("[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+\n$", recovery_key1)
-    recovery_key2 = cvm.run_cmd(["nullbootctl", "recovery-key", "--create", "--name", "recovery-2"])
-    assert re.match("[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+\n$", recovery_key2)
+    LOGGER.info("Test: test_recovery_key...")
+
+    recovery_key1 = cvm.run_cmd(
+        ["nullbootctl", "recovery-key", "--create", "--name", "recovery-1"]
+    )
+    assert re.match(
+        "[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+\n$", recovery_key1
+    )
+    recovery_key2 = cvm.run_cmd(
+        ["nullbootctl", "recovery-key", "--create", "--name", "recovery-2"]
+    )
+    assert re.match(
+        "[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+-[0-9]+\n$", recovery_key2
+    )
     cvm.run_cmd(["nullbootctl", "recovery-key", "--list"])
-    cvm.run_cmd(["nullbootctl", "recovery-key", "--verify"], input=recovery_key1.encode())
-    cvm.run_cmd(["nullbootctl", "recovery-key", "--verify"], input=recovery_key2.encode())
+    cvm.run_cmd(
+        ["nullbootctl", "recovery-key", "--verify"], input=recovery_key1.encode()
+    )
+    cvm.run_cmd(
+        ["nullbootctl", "recovery-key", "--verify"], input=recovery_key2.encode()
+    )
+    LOGGER.info("PASS: test_recovery_key create")
     cvm.run_cmd(["nullbootctl", "recovery-key", "--delete", "--name", "recovery-1"])
-    cvm.run_cmd(["nullbootctl", "recovery-key", "--verify"], input=recovery_key1.encode(), assert_ok=False)
-    cvm.run_cmd(["nullbootctl", "recovery-key", "--verify"], input=recovery_key2.encode())
+    cvm.run_cmd(
+        ["nullbootctl", "recovery-key", "--verify"],
+        input=recovery_key1.encode(),
+        assert_ok=False,
+    )
+    cvm.run_cmd(
+        ["nullbootctl", "recovery-key", "--verify"], input=recovery_key2.encode()
+    )
     cvm.run_cmd(["nullbootctl", "recovery-key", "--list"])
-    cvm.run_cmd(["nullbootctl", "recovery-key", "--delete", "--name", "recovery-2"], assert_ok=False)
-    cvm.run_cmd(["nullbootctl", "recovery-key", "--verify"], input=recovery_key2.encode())
-    LOGGER.info("Run nullbootctl recovery-key OK")
+    # Expect this command to fail, as the last recovery key cannot be deleted
+    cvm.run_cmd(
+        ["nullbootctl", "recovery-key", "--delete", "--name", "recovery-2"],
+        assert_ok=False,
+    )
+    cvm.run_cmd(
+        ["nullbootctl", "recovery-key", "--verify"], input=recovery_key2.encode()
+    )
+    LOGGER.info("PASS: test_recovery_key delete")
 
 
 def test_fallback_mechanism(
@@ -403,6 +508,7 @@ def test_fallback_mechanism(
     infinite boot-loop on the first entry in BootOrder. Raises
     AssertionError if the logical portion of the test fails.
     """
+    LOGGER.info("Test: test_fallback_mechanism...")
     failures = []
 
     initial_bootvars = EFIVars.from_efibootmgr(cvm)
@@ -417,8 +523,8 @@ def test_fallback_mechanism(
     cvm.copy_files([broken_uki_path], "/usr/lib/linux/efi/")
     LOGGER.debug(f"Copied {repr(broken_uki_path)} to '/usr/lib/linux/efi/'")
 
-    cvm.run_cmd(["nullbootctl"])
-    LOGGER.info("Run nullbootctl OK")
+    cvm.run_cmd(["nullbootctl", "install"])
+    LOGGER.info("Run nullbootctl install OK")
 
     bad_kernel_bootvars = EFIVars.from_efibootmgr(cvm)
     if bad_kernel_bootvars.boot_order != initial_bootvars.boot_order:
@@ -429,6 +535,9 @@ def test_fallback_mechanism(
                 "got BootOrder": boot_order_hex_str(bad_kernel_bootvars.boot_order),
             }
         )
+    else:
+        LOGGER.info("PASS: test_fallback_mechanism 1")
+
     if bad_kernel_bootvars.boot_current != initial_bootvars.boot_current:
         failures.append(
             {
@@ -439,6 +548,9 @@ def test_fallback_mechanism(
                 "got BootCurrent": boot_entry_hex_str(bad_kernel_bootvars.boot_current),
             }
         )
+    else:
+        LOGGER.info("PASS: test_fallback_mechanism 2")
+
     if bad_kernel_bootvars.boot_next == initial_bootvars.boot_next:
         failures.append(
             {
@@ -450,6 +562,9 @@ def test_fallback_mechanism(
                 ),
             }
         )
+    else:
+        LOGGER.info("PASS: test_fallback_mechanism 3")
+
     if bad_kernel_bootvars.entries == initial_bootvars.entries:
         failures.append(
             {
@@ -461,6 +576,8 @@ def test_fallback_mechanism(
                 ),
             }
         )
+    else:
+        LOGGER.info("PASS: test_fallback_mechanism 4")
 
     # If failed at this point, the rest of the test is invalid
     assert failures == [], f"Fallback mechanism failed: {pformat(failures)}"
@@ -478,6 +595,9 @@ def test_fallback_mechanism(
                 "got": post_restart_bootvars.dump(),
             }
         )
+    else:
+        LOGGER.info("PASS: test_fallback_mechanism 5")
+
     if bad_kernel_bootvars.boot_current != post_restart_bootvars.boot_current:
         failures.append(
             {
@@ -486,6 +606,9 @@ def test_fallback_mechanism(
                 "got": post_restart_bootvars.dump(),
             }
         )
+    else:
+        LOGGER.info("PASS: test_fallback_mechanism 6")
+
     if post_restart_bootvars.boot_next != None:
         failures.append(
             {
@@ -494,6 +617,8 @@ def test_fallback_mechanism(
                 "got": boot_entry_hex_str(post_restart_bootvars.boot_next),
             }
         )
+    else:
+        LOGGER.info("PASS: test_fallback_mechanism 7")
 
     assert failures == [], f"Fallback mechanism failed: {pformat(failures)}"
 
@@ -511,6 +636,7 @@ def test_systemd_service(
     kernel is booted from BootNext is BootOrder[0] and BootCurrent after
     restart. Raises AssertionError if the logical portion of thetest fails.
     """
+    LOGGER.info("Test: test_systemd_service...")
     failures = []
 
     initial_bootvars = EFIVars.from_efibootmgr(cvm)
@@ -518,8 +644,8 @@ def test_systemd_service(
     # Copy known good kernel to test it boots properly
     copy_host_kernel(cvm, latest_kernel_version)
 
-    cvm.run_cmd(["nullbootctl"])
-    LOGGER.info("Run nullbootctl OK")
+    cvm.run_cmd(["nullbootctl", "install"])
+    LOGGER.info("Run nullbootctl install OK")
 
     good_kernel_bootvars = EFIVars.from_efibootmgr(cvm)
 
@@ -531,6 +657,9 @@ def test_systemd_service(
                 "got BootOrder": boot_order_hex_str(good_kernel_bootvars.boot_order),
             }
         )
+    else:
+        LOGGER.info("PASS: test_systemd_service 1")
+
     if good_kernel_bootvars.boot_current != initial_bootvars.boot_current:
         failures.append(
             {
@@ -543,6 +672,8 @@ def test_systemd_service(
                 ),
             }
         )
+    else:
+        LOGGER.info("PASS: test_systemd_service 2")
 
     if (
         good_kernel_bootvars.boot_next == None
@@ -558,6 +689,8 @@ def test_systemd_service(
                 ),
             }
         )
+    else:
+        LOGGER.info("PASS: test_systemd_service 3")
 
     # If failed at this point, the rest of the test is invalid
     assert failures == [], f"Failed to install new kernel: {pformat(failures)}"
@@ -576,6 +709,9 @@ def test_systemd_service(
                 "got BootCurrent": boot_entry_hex_str(reboot_bootvars.boot_current),
             }
         )
+    else:
+        LOGGER.info("PASS: test_systemd_service 4")
+
     if reboot_bootvars.boot_current != reboot_bootvars.boot_order[0]:
         failures.append(
             {
@@ -584,8 +720,123 @@ def test_systemd_service(
                 "BootOrder": boot_order_hex_str(reboot_bootvars.boot_order),
             }
         )
+    else:
+        LOGGER.info("PASS: test_systemd_service 5")
 
     assert failures == [], f"Systemd service failed: {pformat(failures)}"
+
+
+def prepare_image_nullboot(workdir, cvm_image_name, uefi_config_path):
+    """Use nullboot to encrypt and deploy the image."""
+
+    nullboot_encrypter = NullbootEncrypter()
+    LOGGER.debug("Extracting nullbootctl...")
+    nullboot_encrypter.extract_nullbootctl(workdir, cvm_image_name)
+    LOGGER.debug("Extracted nullbootctl")
+
+    # VirtualMachine uses "disk.img" as the name of the image
+    encrypted_image_name = "disk.img"
+    nullboot_encrypter.encrypt(
+        image_dir=workdir,
+        image_name=cvm_image_name,
+        encrypted_image_name=encrypted_image_name,
+        cwd=workdir,
+    )
+    LOGGER.debug("Encrypted CVM Image with mechanism 'nullboot'")
+
+    nullboot_encrypter.deploy(
+        uefi_config_path=uefi_config_path,
+        encrypted_image_name=encrypted_image_name,
+        srk_path="srk.pub",
+        cwd=workdir,
+    )
+    LOGGER.debug("Deployed CVM Image with mechanism 'nullboot'")
+
+
+def prepare_image_eci(workdir, cvm_image_name, uefi_config_path):
+    """Use encrypt-cloud-image to finalize the image.
+
+    - download the encrypt-cloud-image tool
+    - encrypt
+    - deploy
+    """
+    eci = EncryptCloudImage(workdir)
+    LOGGER.debug("Initialized encrypt-cloud-image")
+
+    # VirtualMachine uses "disk.img" as the name of the image
+    encrypted_image_name = "disk.img"
+    eci.encrypt(
+        image_dir=workdir,
+        image_name=cvm_image_name,
+        encrypted_image_name=encrypted_image_name,
+        cwd=workdir,
+    )
+    LOGGER.debug("Encrypted CVM Image with mechanism 'encrypt-cloud-image'")
+
+    eci.deploy(
+        uefi_config_path=uefi_config_path,
+        encrypted_image_name=encrypted_image_name,
+        srk_path="srk.pub",
+        cwd=workdir,
+    )
+    LOGGER.debug("Deployed CVM Image with mechanism 'encrypt-cloud-image'")
+
+
+def prepare_image(
+    workdir,
+    release,
+    arch,
+    efi_signature,
+    deploy_mechanism=None,
+    packages=[],
+    preinstall=False,
+):
+    """Setup an initial cloud image.
+
+    - download a cloud image of the given release and arch
+    - preinstall packages (only for mechanism nullboot and if preinstall, as
+      some old cloud images don't have compatible nullboot)
+    - initialize a virtual TPM and provision it with a SRK
+    - boot once to update OVMF variables
+    - add efi_signature to OVMF variables
+    - encrypt the image
+    - deploy the image
+    """
+
+    # Ensure NBD is loaded before setting up VM infrastructure (which can be time-consuming)
+    nbd.ensure_module_loaded()
+
+    # Download a cloud image
+    cvm_image_name = ConfidentialVirtualMachine.prepare_cvm_image(
+        workdir, release, arch
+    )
+    LOGGER.debug(f"Downloaded and truncated CVM Image: {cvm_image_name}")
+
+    if deploy_mechanism == "nullboot" and len(packages) > 0 and preinstall:
+        # With this mechanism, if packages have been given on the command line,
+        # install them in the initial CVM image.
+        # This gives the possibility of pre-installing other versions of nullboot
+        # to be used for the initial provisioning (encrypt and deploy).
+        ConfidentialVirtualMachine.install_packages_offline(
+            workdir, cvm_image_name, packages
+        )
+
+    # Create virtual machine
+    cvm = ConfidentialVirtualMachine(workdir, None, arch, util.Firmware.UEFI)
+    LOGGER.debug("Initialized VM Environment")
+
+    # Add this to the UEFI VARS of the VM
+    efi_signature.register_to_vm(cvm)
+    LOGGER.debug("Registered EFI Signature to VM")
+
+    uefi_config_path = write_uefi_config(cvm)
+    LOGGER.debug("Wrote UEFI Config")
+
+    if deploy_mechanism == "nullboot":
+        prepare_image_nullboot(workdir, cvm_image_name, uefi_config_path)
+    else:
+        prepare_image_eci(workdir, cvm_image_name, uefi_config_path)
+    return cvm
 
 
 def execute(args):
@@ -596,46 +847,22 @@ def execute(args):
 
     tempdir = tempfile.TemporaryDirectory("")
 
+    # Generate a private key and certificate used for some tests
+    efi_signature = EFISignature.x509_format(tempdir.name)
+
+    # Copy packages given on the command line to the working directory
+    # (and verify they are in the allowed set)
     package_paths = util.prepare_packages(tempdir.name, PACKAGE_SETS[arch], packages)
 
-    # Download ECI before image to ensure NBD is loaded before setting up
-    # VM infrastructure (which can be time-consuming)
-    eci = EncryptCloudImage(tempdir.name)
-    LOGGER.debug("Initialized encrypt-cloud-image")
-
-    cvm_image_name = ConfidentialVirtualMachine.prepare_cvm_image(
-        tempdir.name, release, arch
+    cvm = prepare_image(
+        tempdir.name,
+        release,
+        arch,
+        efi_signature,
+        deploy_mechanism=args.deploy_mechanism,
+        packages=packages,
+        preinstall=args.preinstall,
     )
-    LOGGER.debug("Downloaded and truncated CVM Image")
-
-    # Create virtual machine
-    cvm = ConfidentialVirtualMachine(tempdir.name, None, arch, util.Firmware.UEFI)
-    LOGGER.debug("Initialized VM Environment")
-
-    efi_signature = EFISignature.x509_format(tempdir.name)
-    efi_signature.register_to_vm(cvm)
-    LOGGER.debug("Registered EFI Signature to VM")
-
-    uefi_config_path = write_uefi_config(cvm)
-    LOGGER.debug("Wrote UEFI Config")
-
-    # VirtualMachine uses "disk.img" as the name of the image
-    encrypted_image_name = "disk.img"
-    eci.encrypt(
-        image_dir=tempdir.name,
-        image_name=cvm_image_name,
-        encrypted_image_name=encrypted_image_name,
-        cwd=tempdir.name,
-    )
-    LOGGER.debug("Encrypted CVM Image")
-
-    eci.deploy(
-        uefi_config_path=uefi_config_path,
-        encrypted_image_name=encrypted_image_name,
-        srk_path="srk.pub",
-        cwd=tempdir.name,
-    )
-    LOGGER.debug("Deployed CVM Image")
 
     LOGGER.info("Begin Testing")
     cvm.start()
@@ -655,14 +882,15 @@ def execute(args):
 
     # Run test
     test_recovery_key(cvm)
-    LOGGER.info("Test recovery key OK")
+    LOGGER.info("PASS: test_recovery_key all")
 
     test_fallback_mechanism(cvm, efi_signature, latest_kernel_version, tempdir)
-    LOGGER.info("Test fallback mechanism OK")
+    LOGGER.info("PASS: test_fallback_mechanism all")
 
     latest_kernel_version += 1
     test_systemd_service(cvm, efi_signature, latest_kernel_version, tempdir)
-    LOGGER.info("Test systemd service OK")
+    LOGGER.info("PASS: test_systemd_service all")
 
     cvm.shutdown()
     LOGGER.info("Shut down OK")
+    LOGGER.info("PASS: all tests passed")

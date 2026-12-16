@@ -416,6 +416,8 @@ class SbatLevel:
     self.entries[cnam] = cgen
 
 def runcmd(args, assert_ok=True, cwd=None):
+  if DEBUG:
+    print("runcmd:", ' '.join(args))
   if cwd:
     result = subprocess.run(args, capture_output=not DEBUG, cwd=cwd)
   else:

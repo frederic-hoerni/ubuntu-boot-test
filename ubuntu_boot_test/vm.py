@@ -352,6 +352,8 @@ class VirtualMachine:
     self._vm_process.wait()
 
   def run_cmd(self, args, assert_ok=True, input=None):
+    if DEBUG:
+      print("vm:run_cmd: " + " ".join(args))
     result = subprocess.run(["ssh",
       "-o", "StrictHostKeyChecking=no",
       "-o", "UserKnownHostsFile=/dev/null",

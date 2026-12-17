@@ -50,7 +50,9 @@ Your test environment:
 - Kernel support for vsockets is present and `/dev/vhost-vsock` is accessible.
 - For best performance, `/dev/kvm` is accessible and virtualization is available
   (this means nested virtualization in case of running ubuntu-boot-test itself in a VM).
-- Netboot tests require running as root for setting up the network bridge and taps.
+- The following tests require running as root:
+    * Netboot tests, for setting up the network bridge and taps;
+    * Nullboot tests, for image manipulation (qemu-nbd, chroot, encryption)
 
 1. Install the dependencies listed in `debian/control` under `Depends`.
 2. Select the desired test (see `ubuntu_boot_test/cmd_*.py`).
@@ -59,3 +61,9 @@ Your test environment:
    Simply download the old ones for packages you did not modify, and provide the new ones for
    the rest.
 3. Execute `./ubuntu_boot_test_run <TESTNAME> -r <RELEASE> -a <ARCH> package_dir/*.deb
+
+
+## Links
+
+See also:
+- [README-nullboot.md](README-nullboot.md) for running nullboot tests.

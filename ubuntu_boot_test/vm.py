@@ -194,6 +194,49 @@ class VirtualMachine:
       if f.tell() < vars_length:
         f.write(b"\xff" * (vars_length - f.tell()))
 
+  def boot_firmware_once(self, timeout=300):
+    """Boot the firmware once with no disk/NIC so it finishes first-boot
+    variable updates, then power it off.
+
+    Newer OVMF builds (e.g. 2025.11) ship a VARS template whose db lacks
+    entries (Microsoft Option ROM UEFI CA 2023) that the firmware adds -
+    and measures into PCR7 - on first boot. Anything that predicts PCR7
+    from the vars file (encrypt-cloud-image deploy --uefi-config) must
+    therefore read it *after* this has run.
+    """
+    assert self._firmware == Firmware.UEFI
+    if kvm_supported(self._arch):
+      accel, cpu = "kvm", "host"
+    else:
+      accel, cpu = "tcg", self._config["cpu"]
+    log_path = os.path.join(self._vmdir, "firmware-prime.log")
+    open(log_path, "wb").close()
+    proc = subprocess.Popen([self._config["cmd"],
+      "-m", self._config["ram"],
+      "-M", f"{self._config['machine']},accel={accel}",
+      "-cpu", cpu,
+      "-display", "none",
+      "-vga", "none",
+      "-monitor", "none",
+      "-nic", "none",
+      "-serial", f"file:{log_path}",
+      "-drive", f"file={self._config['fw_code']},if=pflash,format=raw,unit=0,readonly=on",
+      "-drive", f"file={self._uefi_vars_path},if=pflash,format=raw,unit=1",
+    ])
+    try:
+      deadline = time.monotonic() + timeout
+      # With nothing to boot, BDS reports this once all variable setup is done
+      while True:
+        with open(log_path, "rb") as f:
+          if b"No bootable option or device was found" in f.read():
+            break
+        assert proc.poll() is None, "Firmware exited unexpectedly"
+        assert time.monotonic() < deadline, "Timed out waiting for firmware first boot"
+        time.sleep(0.5)
+    finally:
+      proc.terminate()
+      proc.wait()
+
   def start(self, ephemeral_snapshot=False, wait=True, tapname=None, tpm=None):
     if kvm_supported(self._arch):
       accel = "kvm"

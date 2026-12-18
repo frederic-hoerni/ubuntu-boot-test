@@ -825,6 +825,12 @@ def prepare_image(
     cvm = ConfidentialVirtualMachine(workdir, None, arch, util.Firmware.UEFI)
     LOGGER.debug("Initialized VM Environment")
 
+    # Newer OVMF adds certs to db on first boot (changing PCR7), so let it
+    # do so before the UEFI config used for PCR prediction is generated
+    LOGGER.debug("Booting firmware once to finalize Secure Boot variables...")
+    cvm.boot_firmware_once()
+    LOGGER.debug("Booted firmware once to finalize Secure Boot variables")
+
     # Add this to the UEFI VARS of the VM
     efi_signature.register_to_vm(cvm)
     LOGGER.debug("Registered EFI Signature to VM")
